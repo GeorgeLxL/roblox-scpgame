@@ -1,0 +1,1152 @@
+<roblox version="4">
+  <Item class="Lighting" referent="0">
+    <Properties>
+      <string name="Name">Lighting</string>
+    </Properties>
+  </Item>
+  <Item class="ReplicatedStorage" referent="1">
+    <Properties>
+      <string name="Name">ReplicatedStorage</string>
+    </Properties>
+    <Item class="ModuleScript" referent="2">
+      <Properties>
+        <string name="Name">Config</string>
+        <string name="Source"><![CDATA[--!strict
+-- Shared tuning values for the SCP facility game.
+-- Edit numbers here to retune the game without touching logic.
+
+local Config = {}
+
+-- Map / geometry
+Config.WallHeight = 16
+Config.WallThickness = 2
+Config.DoorwayWidth = 10
+Config.DoorHeight = 12
+
+-- Round pacing (seconds)
+Config.Round = {
+	Intermission = 8, -- lobby time between rounds
+	BreachDelay = 25, -- time after spawn before SCP-173 breaches
+	MaxTime = 180, -- hard cap on a round
+}
+
+-- SCP-173 behaviour
+Config.SCP173 = {
+	WalkSpeed = 30, -- studs/sec when not observed (player default is 16)
+	ObserveGrace = 0.25, -- if a living player reported "seeing" within this window, it freezes
+	KillRange = 6.5, -- distance at which it snaps a player's neck
+}
+
+Config.MaxClearance = 3
+
+return Config
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="3">
+      <Properties>
+        <string name="Name">Net</string>
+        <string name="Source"><![CDATA[--!strict
+-- Tiny networking helper. The server creates RemoteEvents on demand;
+-- the client waits for them. Both sides call Net.event("Name").
+
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Net = {}
+
+local folder: Folder
+if RunService:IsServer() then
+	folder = ReplicatedStorage:FindFirstChild("Remotes") :: Folder
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = "Remotes"
+		folder.Parent = ReplicatedStorage
+	end
+else
+	folder = ReplicatedStorage:WaitForChild("Remotes") :: Folder
+end
+
+function Net.event(name: string): RemoteEvent
+	if RunService:IsServer() then
+		local e = folder:FindFirstChild(name)
+		if not e then
+			e = Instance.new("RemoteEvent")
+			e.Name = name
+			e.Parent = folder
+		end
+		return e :: RemoteEvent
+	else
+		return folder:WaitForChild(name) :: RemoteEvent
+	end
+end
+
+return Net
+]]></string>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="4">
+    <Properties>
+      <string name="Name">ServerScriptService</string>
+    </Properties>
+    <Item class="Script" referent="5">
+      <Properties>
+        <string name="Name">AccessSystem</string>
+        <token name="RunContext">0</token>
+        <string name="Source"><![CDATA[-- Handles keycard pickups and keycard-gated sliding doors.
+-- Doors open by tweening their slab down into the floor.
+
+local CollectionService = game:GetService("CollectionService")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage:WaitForChild("Config"))
+local Net = require(ReplicatedStorage:WaitForChild("Net"))
+
+local notify = Net.event("Notify")
+
+workspace:WaitForChild("Facility")
+
+local function setSlab(model, open)
+	local slab = model.PrimaryPart
+	if not slab then
+		return
+	end
+	local closedY = model:GetAttribute("ClosedY")
+	local y = open and (closedY - (Config.DoorHeight + 1)) or closedY
+	slab.CanCollide = not open
+	TweenService
+		:Create(slab, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			CFrame = CFrame.new(slab.Position.X, y, slab.Position.Z),
+		})
+		:Play()
+end
+
+local function setupDoor(model)
+	model:GetAttributeChangedSignal("Open"):Connect(function()
+		setSlab(model, model:GetAttribute("Open"))
+	end)
+
+	if model:GetAttribute("IsBreach") then
+		return -- breach doors are opened by the RoundManager, not by players
+	end
+
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = "Open"
+	prompt.ObjectText = "Door — Lvl " .. tostring(model:GetAttribute("RequiredLevel"))
+	prompt.HoldDuration = 0
+	prompt.MaxActivationDistance = 10
+	prompt.RequiresLineOfSight = false
+	prompt.Parent = model.PrimaryPart
+
+	prompt.Triggered:Connect(function(player)
+		if model:GetAttribute("Open") then
+			return
+		end
+		local req = model:GetAttribute("RequiredLevel") or 0
+		if (player:GetAttribute("Clearance") or 0) >= req then
+			model:SetAttribute("Open", true)
+			task.delay(4, function()
+				if model and model.Parent then
+					model:SetAttribute("Open", false)
+				end
+			end)
+		else
+			notify:FireClient(player, "ACCESS DENIED — Requires Clearance Lvl " .. req)
+		end
+	end)
+end
+
+local function setupKeycard(card)
+	local level = card:GetAttribute("Level") or 1
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = "Take"
+	prompt.ObjectText = "Keycard — Lvl " .. level
+	prompt.HoldDuration = 0.4
+	prompt.MaxActivationDistance = 8
+	prompt.RequiresLineOfSight = false
+	prompt.Parent = card
+
+	prompt.Triggered:Connect(function(player)
+		if (player:GetAttribute("Clearance") or 0) < level then
+			player:SetAttribute("Clearance", level)
+		end
+		notify:FireClient(player, "Picked up Keycard Level " .. level)
+	end)
+end
+
+for _, model in ipairs(CollectionService:GetTagged("Door")) do
+	setupDoor(model)
+end
+CollectionService:GetInstanceAddedSignal("Door"):Connect(setupDoor)
+
+for _, card in ipairs(CollectionService:GetTagged("Keycard")) do
+	setupKeycard(card)
+end
+CollectionService:GetInstanceAddedSignal("Keycard"):Connect(setupKeycard)
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="6">
+      <Properties>
+        <string name="Name">CombatSystem</string>
+        <token name="RunContext">0</token>
+        <string name="Source"><![CDATA[-- Processes Security pistol fire: validates the shooter, raycasts toward the
+-- reported aim point, damages Class-D, draws a tracer, and awards Kills.
+
+local Players = game:GetService("Players")
+local Debris = game:GetService("Debris")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Net = require(ReplicatedStorage:WaitForChild("Net"))
+
+local fire = Net.event("Fire")
+local lastShot: { [Player]: number } = {}
+
+local function tracer(from: Vector3, to: Vector3)
+	local dist = (to - from).Magnitude
+	if dist < 0.1 then
+		return
+	end
+	local beam = Instance.new("Part")
+	beam.Anchored = true
+	beam.CanCollide = false
+	beam.CanQuery = false
+	beam.Material = Enum.Material.Neon
+	beam.Color = Color3.fromRGB(255, 230, 130)
+	beam.Size = Vector3.new(0.15, 0.15, dist)
+	beam.CFrame = CFrame.lookAt(from, to) * CFrame.new(0, 0, -dist / 2)
+	beam.Parent = workspace
+	Debris:AddItem(beam, 0.08)
+end
+
+fire.OnServerEvent:Connect(function(player, aimPoint)
+	if typeof(aimPoint) ~= "Vector3" then
+		return
+	end
+
+	local char = player.Character
+	local tool = char and char:FindFirstChildOfClass("Tool")
+	if not tool or not tool:GetAttribute("Weapon") then
+		return -- not holding a weapon: ignore
+	end
+
+	local cooldown = tool:GetAttribute("Cooldown") or 0.4
+	local now = os.clock()
+	if lastShot[player] and now - lastShot[player] < cooldown then
+		return
+	end
+	lastShot[player] = now
+
+	local head = char:FindFirstChild("Head")
+	if not head then
+		return
+	end
+
+	local origin = head.Position
+	local range = tool:GetAttribute("Range") or 120
+	local direction = aimPoint - origin
+	if direction.Magnitude > range then
+		direction = direction.Unit * range
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { char }
+	local result = workspace:Raycast(origin, direction, params)
+
+	local hitPoint = result and result.Position or (origin + direction)
+	tracer(origin, hitPoint)
+
+	if not result or not result.Instance then
+		return
+	end
+
+	local victimChar = result.Instance:FindFirstAncestorWhichIsA("Model")
+	local victim = victimChar and Players:GetPlayerFromCharacter(victimChar)
+	if not victim then
+		return
+	end
+
+	-- Guards only harm active Class-D
+	if victim:GetAttribute("Role") ~= "D-Class" or victim:GetAttribute("Escaped") then
+		return
+	end
+	local hum = victimChar:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then
+		return
+	end
+
+	local damage = tool:GetAttribute("Damage") or 34
+	hum:TakeDamage(damage)
+	if hum.Health <= 0 then
+		local stats = player:FindFirstChild("leaderstats")
+		if stats and stats:FindFirstChild("Kills") then
+			stats.Kills.Value += 1
+		end
+	end
+end)
+
+Players.PlayerRemoving:Connect(function(p)
+	lastShot[p] = nil
+end)
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="7">
+      <Properties>
+        <string name="Name">MapBuilder</string>
+        <token name="RunContext">0</token>
+        <string name="Source"><![CDATA[-- Builds the SCP facility out of parts at runtime (no manual F3X needed).
+-- Everything is created inside one folder, tagged, then parented to Workspace
+-- LAST so that other systems can safely WaitForChild("Facility") and find tags.
+
+local CollectionService = game:GetService("CollectionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage:WaitForChild("Config"))
+
+local H = Config.WallHeight
+local T = Config.WallThickness
+local GAP = Config.DoorwayWidth
+local DOOR_H = Config.DoorHeight
+
+local WALL_COLOR = Color3.fromRGB(96, 100, 108)
+local FLOOR_COLOR = Color3.fromRGB(58, 60, 66)
+local CEIL_COLOR = Color3.fromRGB(40, 42, 47)
+
+local facility = Instance.new("Folder")
+facility.Name = "Facility"
+
+local function makePart(size: Vector3, pos: Vector3, color: Color3, name: string, parent: Instance, material: Enum.Material?): Part
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.Size = size
+	p.Position = pos
+	p.Color = color
+	p.Material = material or Enum.Material.Concrete
+	p.Name = name
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.Parent = parent
+	return p
+end
+
+-- Build a rectangular room centred at (cx, cz) with walls/floor/ceiling.
+-- `doorways` is a list of sides ("+x","-x","+z","-z") that get a centred gap.
+local function buildRoom(name: string, cx: number, cz: number, w: number, d: number, doorways: { string })
+	local room = Instance.new("Folder")
+	room.Name = name
+	room.Parent = facility
+
+	makePart(Vector3.new(w, 1, d), Vector3.new(cx, -0.5, cz), FLOOR_COLOR, "Floor", room)
+	makePart(Vector3.new(w, 1, d), Vector3.new(cx, H + 0.5, cz), CEIL_COLOR, "Ceiling", room)
+
+	-- ceiling light(s) so the enclosed rooms aren't pitch black
+	local lightsX = math.max(1, math.floor(w / 40))
+	for i = 1, lightsX do
+		local lx = cx - w / 2 + (i - 0.5) * (w / lightsX)
+		local fixture = makePart(Vector3.new(4, 0.4, 4), Vector3.new(lx, H - 0.4, cz), Color3.fromRGB(245, 245, 230), "Light", room, Enum.Material.Neon)
+		fixture.CanCollide = false
+		local light = Instance.new("PointLight")
+		light.Brightness = 1.6
+		light.Range = 34
+		light.Color = Color3.fromRGB(255, 248, 224)
+		light.Parent = fixture
+	end
+
+	local function hasDoor(side: string): boolean
+		for _, s in ipairs(doorways) do
+			if s == side then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- +Z / -Z walls run along the X axis (thin in Z)
+	for _, info in ipairs({ { s = "+z", zc = cz + d / 2 }, { s = "-z", zc = cz - d / 2 } }) do
+		if hasDoor(info.s) then
+			local segW = (w - GAP) / 2
+			makePart(Vector3.new(segW, H, T), Vector3.new(cx - (w + GAP) / 4, H / 2, info.zc), WALL_COLOR, "Wall", room)
+			makePart(Vector3.new(segW, H, T), Vector3.new(cx + (w + GAP) / 4, H / 2, info.zc), WALL_COLOR, "Wall", room)
+			makePart(Vector3.new(GAP, H - DOOR_H, T), Vector3.new(cx, DOOR_H + (H - DOOR_H) / 2, info.zc), WALL_COLOR, "Lintel", room)
+		else
+			makePart(Vector3.new(w, H, T), Vector3.new(cx, H / 2, info.zc), WALL_COLOR, "Wall", room)
+		end
+	end
+
+	-- +X / -X walls run along the Z axis (thin in X)
+	for _, info in ipairs({ { s = "+x", xc = cx + w / 2 }, { s = "-x", xc = cx - w / 2 } }) do
+		if hasDoor(info.s) then
+			local segD = (d - GAP) / 2
+			makePart(Vector3.new(T, H, segD), Vector3.new(info.xc, H / 2, cz - (d + GAP) / 4), WALL_COLOR, "Wall", room)
+			makePart(Vector3.new(T, H, segD), Vector3.new(info.xc, H / 2, cz + (d + GAP) / 4), WALL_COLOR, "Wall", room)
+			makePart(Vector3.new(T, H - DOOR_H, GAP), Vector3.new(info.xc, DOOR_H + (H - DOOR_H) / 2, cz), WALL_COLOR, "Lintel", room)
+		else
+			makePart(Vector3.new(T, H, d), Vector3.new(info.xc, H / 2, cz), WALL_COLOR, "Wall", room)
+		end
+	end
+
+	return room
+end
+
+-- A sliding keycard / breach door that fills a doorway gap.
+local function makeDoor(name: string, pos: Vector3, size: Vector3, requiredLevel: number, isBreach: boolean)
+	local model = Instance.new("Model")
+	model.Name = name
+
+	-- The whole slab is tinted by required clearance so it reads at a glance.
+	-- (Kept as one part so it slides cleanly as a single PrimaryPart.)
+	local slabColor = isBreach and Color3.fromRGB(200, 30, 30)
+		or (requiredLevel >= 3 and Color3.fromRGB(170, 70, 70))
+		or (requiredLevel >= 1 and Color3.fromRGB(70, 110, 180))
+		or Color3.fromRGB(90, 170, 110)
+	local slab = makePart(size, pos, slabColor, "Slab", model, Enum.Material.DiamondPlate)
+	model.PrimaryPart = slab
+
+	model:SetAttribute("RequiredLevel", requiredLevel)
+	model:SetAttribute("IsBreach", isBreach)
+	model:SetAttribute("Open", false)
+	model:SetAttribute("ClosedY", pos.Y)
+	model.Parent = facility
+
+	CollectionService:AddTag(model, "Door")
+	if isBreach then
+		CollectionService:AddTag(model, "BreachDoor")
+	end
+	return model
+end
+
+local function makeKeycard(x: number, z: number, level: number)
+	local pedestal = makePart(Vector3.new(3, 4, 3), Vector3.new(x, 2, z), Color3.fromRGB(45, 47, 52), "Pedestal", facility, Enum.Material.Metal)
+	local color = level >= 3 and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(80, 150, 230)
+	local card = makePart(Vector3.new(2, 0.3, 3), Vector3.new(x, 4.4, z), color, "Keycard", facility, Enum.Material.Neon)
+	card.CanCollide = false
+	card:SetAttribute("Level", level)
+	CollectionService:AddTag(card, "Keycard")
+	return card
+end
+
+-- ---- Layout -------------------------------------------------------------
+-- Spawn room <-(free door)-> Corridor <-(L3 door)-> Exit room
+--   Corridor branches to: SCP-173 chamber (breach door) and Keycard room (free)
+
+buildRoom("SpawnRoom", 0, 0, 40, 40, { "+x" })
+buildRoom("Corridor", 70, 0, 100, 16, { "-x", "+x", "+z", "-z" })
+buildRoom("ChamberSCP173", 70, 28, 30, 40, { "-z" })
+buildRoom("KeycardRoom", 70, -28, 30, 40, { "+z" })
+buildRoom("ExitRoom", 140, 0, 40, 40, { "-x" })
+
+makeDoor("Door_SpawnToHall", Vector3.new(20, DOOR_H / 2, 0), Vector3.new(1, DOOR_H, GAP), 0, false)
+makeDoor("Door_HallToExit", Vector3.new(120, DOOR_H / 2, 0), Vector3.new(1, DOOR_H, GAP), 3, false)
+makeDoor("Door_HallToKeycards", Vector3.new(70, DOOR_H / 2, -8), Vector3.new(GAP, DOOR_H, 1), 0, false)
+makeDoor("Door_Breach", Vector3.new(70, DOOR_H / 2, 8), Vector3.new(GAP, DOOR_H, 1), 99, true)
+
+makeKeycard(64, -36, 1)
+makeKeycard(76, -36, 3)
+
+-- D-class spawn pad
+local spawn = Instance.new("SpawnLocation")
+spawn.Name = "DClassSpawn"
+spawn.Anchored = true
+spawn.Size = Vector3.new(14, 1, 14)
+spawn.Position = Vector3.new(0, 0.5, 0)
+spawn.Color = Color3.fromRGB(200, 150, 40)
+spawn.Material = Enum.Material.Metal
+spawn.Neutral = true
+spawn.Parent = facility
+
+-- Exit zone
+local exit = makePart(Vector3.new(20, 1, 20), Vector3.new(140, 0.6, 0), Color3.fromRGB(60, 220, 90), "ExitZone", facility, Enum.Material.Neon)
+exit.CanCollide = false
+exit.Transparency = 0.35
+
+-- SCP-173 spawn marker (invisible)
+local marker = makePart(Vector3.new(1, 1, 1), Vector3.new(70, 0.5, 28), Color3.new(1, 1, 1), "SCP173Spawn", facility)
+marker.Transparency = 1
+marker.CanCollide = false
+
+facility.Parent = workspace
+print("[MapBuilder] Facility built.")
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="8">
+      <Properties>
+        <string name="Name">RoundManager</string>
+        <token name="RunContext">0</token>
+        <string name="Source"><![CDATA[-- Drives the game loop: intermission -> spawn D-class -> breach -> escape/death.
+-- Awards an "Escapes" leaderstat for reaching the exit.
+
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local SoundService = game:GetService("SoundService")
+local Teams = game:GetService("Teams")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage:WaitForChild("Config"))
+local Net = require(ReplicatedStorage:WaitForChild("Net"))
+
+local facility = workspace:WaitForChild("Facility")
+local spawnPad = facility:WaitForChild("DClassSpawn")
+local exitZone = facility:WaitForChild("ExitZone")
+local scp = facility:WaitForChild("SCP173")
+local breachDoor = CollectionService:GetTagged("BreachDoor")[1]
+
+local roundState = Net.event("RoundState")
+local notify = Net.event("Notify")
+
+local function broadcast(text: string)
+	roundState:FireAllClients(text)
+end
+
+-- ---- lighting moods ------------------------------------------------------
+local orig = {
+	Ambient = Lighting.Ambient,
+	OutdoorAmbient = Lighting.OutdoorAmbient,
+	Brightness = Lighting.Brightness,
+	ClockTime = Lighting.ClockTime,
+}
+-- Looping alarm siren. Drop your own audio asset into the SoundId below to
+-- enable it (left blank so the game never errors on a missing/moderated asset).
+local siren = Instance.new("Sound")
+siren.Name = "BreachSiren"
+siren.Looped = true
+siren.Volume = 0.5
+siren.SoundId = "" -- e.g. "rbxassetid://1234567890"
+siren.Parent = SoundService
+
+local pulsing = false
+local function breachLighting()
+	Lighting.OutdoorAmbient = Color3.fromRGB(45, 5, 5)
+	Lighting.Brightness = 1
+	Lighting.ClockTime = 0
+	if siren.SoundId ~= "" then
+		siren:Play()
+	end
+	pulsing = true
+	task.spawn(function()
+		local bright = true
+		while pulsing do
+			Lighting.Ambient = bright and Color3.fromRGB(95, 8, 8) or Color3.fromRGB(28, 3, 3)
+			bright = not bright
+			task.wait(0.5)
+		end
+	end)
+end
+local function restoreLighting()
+	pulsing = false
+	siren:Stop()
+	Lighting.Ambient = orig.Ambient
+	Lighting.OutdoorAmbient = orig.OutdoorAmbient
+	Lighting.Brightness = orig.Brightness
+	Lighting.ClockTime = orig.ClockTime
+end
+
+-- ---- player setup --------------------------------------------------------
+local function setupPlayer(player: Player)
+	player:SetAttribute("InRound", false)
+	player:SetAttribute("Escaped", false)
+	player:SetAttribute("Clearance", 0)
+	player:SetAttribute("Role", "Spectator")
+
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+	stats.Parent = player
+
+	local escapes = Instance.new("IntValue")
+	escapes.Name = "Escapes"
+	escapes.Parent = stats
+
+	local kills = Instance.new("IntValue")
+	kills.Name = "Kills"
+	kills.Parent = stats
+
+	local clearance = Instance.new("IntValue")
+	clearance.Name = "Clearance"
+	clearance.Parent = stats
+
+	player:GetAttributeChangedSignal("Clearance"):Connect(function()
+		clearance.Value = player:GetAttribute("Clearance") or 0
+	end)
+
+	player.CharacterAdded:Connect(function(char)
+		local hum = char:WaitForChild("Humanoid")
+		hum.Died:Connect(function()
+			player:SetAttribute("InRound", false)
+		end)
+	end)
+end
+
+Players.PlayerAdded:Connect(setupPlayer)
+for _, p in ipairs(Players:GetPlayers()) do
+	setupPlayer(p)
+end
+
+-- ---- roles & teams -------------------------------------------------------
+local function ensureTeam(name: string, color: BrickColor): Team
+	local t = Teams:FindFirstChild(name)
+	if not t then
+		t = Instance.new("Team")
+		t.Name = name
+		t.AutoAssignable = false
+		t.TeamColor = color
+		t.Parent = Teams
+	end
+	return t :: Team
+end
+
+local teamD = ensureTeam("Class-D", BrickColor.new("Bright orange"))
+local teamSci = ensureTeam("Scientist", BrickColor.new("Institutional white"))
+local teamSec = ensureTeam("Security", BrickColor.new("Bright blue"))
+
+local ROLES = {
+	["D-Class"] = { clearance = 0, pos = spawnPad.Position + Vector3.new(0, 4, 0), team = teamD, objective = "Reach the EXIT alive." },
+	["Scientist"] = { clearance = 1, pos = Vector3.new(70, 4, 0), team = teamSci, objective = "Escape the breach via the EXIT." },
+	["Security"] = { clearance = 3, pos = Vector3.new(155, 4, 8), team = teamSec, weapon = true, objective = "Stop the Class-D. Survive SCP-173." },
+}
+
+local function givePistol(player: Player)
+	local tool = Instance.new("Tool")
+	tool.Name = "Pistol"
+	tool.RequiresHandle = true
+	tool.CanBeDropped = false
+	tool:SetAttribute("Weapon", true)
+	tool:SetAttribute("Damage", 34)
+	tool:SetAttribute("Range", 120)
+	tool:SetAttribute("Cooldown", 0.4)
+
+	local handle = Instance.new("Part")
+	handle.Name = "Handle"
+	handle.Size = Vector3.new(1, 1, 3)
+	handle.Color = Color3.fromRGB(30, 30, 35)
+	handle.Material = Enum.Material.Metal
+	handle.Parent = tool
+
+	tool.Parent = player:WaitForChild("Backpack")
+end
+
+local function shuffle(t)
+	for i = #t, 2, -1 do
+		local j = math.random(1, i)
+		t[i], t[j] = t[j], t[i]
+	end
+end
+
+local function assignRoles(players)
+	local list = table.clone(players)
+	shuffle(list)
+	local n = #list
+	local sec = (n >= 2) and math.max(1, math.floor(n * 0.25)) or 0
+	local sci = (n >= 4) and math.max(1, math.floor(n * 0.2)) or 0
+	while (sec + sci) >= n do -- always leave at least one Class-D
+		if sci > 0 then
+			sci -= 1
+		elseif sec > 0 then
+			sec -= 1
+		else
+			break
+		end
+	end
+	local roles = {}
+	for i, p in ipairs(list) do
+		if i <= sec then
+			roles[p] = "Security"
+		elseif i <= sec + sci then
+			roles[p] = "Scientist"
+		else
+			roles[p] = "D-Class"
+		end
+	end
+	return roles
+end
+
+local function spawnPlayer(player: Player, role: string)
+	local info = ROLES[role]
+	player:SetAttribute("Role", role)
+	player:SetAttribute("Clearance", info.clearance)
+	player:SetAttribute("Escaped", false)
+	player.Team = info.team
+	player.Neutral = false
+
+	player:LoadCharacter()
+	local char = player.Character or player.CharacterAdded:Wait()
+	local hrp = char:WaitForChild("HumanoidRootPart")
+	local offset = Vector3.new(math.random(-6, 6), 0, math.random(-6, 6))
+	hrp.CFrame = CFrame.new(info.pos + offset)
+
+	if info.weapon then
+		givePistol(player)
+	end
+	player:SetAttribute("InRound", true)
+	notify:FireClient(player, "You are " .. role .. " — " .. info.objective)
+end
+
+-- ---- escape detection ----------------------------------------------------
+exitZone.Touched:Connect(function(hit)
+	local player = Players:GetPlayerFromCharacter(hit.Parent)
+	if not player or not player:GetAttribute("InRound") or player:GetAttribute("Escaped") then
+		return
+	end
+	-- only escapee roles win by reaching the exit
+	local role = player:GetAttribute("Role")
+	if role ~= "D-Class" and role ~= "Scientist" then
+		return
+	end
+	player:SetAttribute("Escaped", true)
+	player:SetAttribute("InRound", false)
+	local stats = player:FindFirstChild("leaderstats")
+	if stats and stats:FindFirstChild("Escapes") then
+		stats.Escapes.Value += 1
+	end
+	notify:FireClient(player, "You ESCAPED. +1")
+	broadcast(player.Name .. " escaped the facility!")
+end)
+
+-- ---- main loop -----------------------------------------------------------
+task.spawn(function()
+	while true do
+		scp:SetAttribute("Active", false)
+		if breachDoor then
+			breachDoor:SetAttribute("Open", false)
+		end
+		restoreLighting()
+
+		if #Players:GetPlayers() == 0 then
+			broadcast("Waiting for players...")
+			task.wait(2)
+			continue
+		end
+
+		for i = Config.Round.Intermission, 1, -1 do
+			broadcast("Next breach drill in " .. i .. "...")
+			task.wait(1)
+		end
+
+		local roundPlayers = Players:GetPlayers()
+		local roles = assignRoles(roundPlayers)
+		for _, p in ipairs(roundPlayers) do
+			spawnPlayer(p, roles[p])
+		end
+		broadcast("Containment failing... D-class & Scientists, reach the EXIT.")
+
+		for i = Config.Round.BreachDelay, 1, -1 do
+			if i <= 5 then
+				broadcast("BREACH IN " .. i .. "...")
+			end
+			task.wait(1)
+		end
+
+		if breachDoor then
+			breachDoor:SetAttribute("Open", true)
+		end
+		scp:SetAttribute("Active", true)
+		breachLighting()
+		broadcast("!! CONTAINMENT BREACH !! SCP-173 is loose — RUN!")
+
+		-- the round resolves once no escapees (D-Class / Scientist) are left in play
+		local elapsed = 0
+		while elapsed < Config.Round.MaxTime do
+			task.wait(1)
+			elapsed += 1
+			local escapeesLeft = 0
+			for _, p in ipairs(Players:GetPlayers()) do
+				if p:GetAttribute("InRound") then
+					local role = p:GetAttribute("Role")
+					if role == "D-Class" or role == "Scientist" then
+						escapeesLeft += 1
+					end
+				end
+			end
+			if escapeesLeft == 0 then
+				break
+			end
+		end
+
+		scp:SetAttribute("Active", false)
+		restoreLighting()
+		broadcast("Round over. Recontaining SCP-173...")
+		task.wait(4)
+	end
+end)
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="9">
+      <Properties>
+        <string name="Name">SCP173</string>
+        <token name="RunContext">0</token>
+        <string name="Source"><![CDATA[-- SCP-173: builds the statue and runs its "moves only when unobserved" AI.
+-- The RoundManager toggles the model's "Active" attribute to enable/contain it.
+
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage:WaitForChild("Config"))
+local Net = require(ReplicatedStorage:WaitForChild("Net"))
+
+local facility = workspace:WaitForChild("Facility")
+local marker = facility:WaitForChild("SCP173Spawn")
+local spawnPos = Vector3.new(marker.Position.X, 4, marker.Position.Z)
+local STATUE_COLOR = Color3.fromRGB(150, 140, 122)
+
+local function buildStatue()
+	local model = Instance.new("Model")
+	model.Name = "SCP173"
+
+	local base = Instance.new("Part")
+	base.Name = "Base"
+	base.Anchored = true
+	base.Size = Vector3.new(4, 8, 3)
+	base.Color = STATUE_COLOR
+	base.Material = Enum.Material.Concrete
+	base.CFrame = CFrame.new(spawnPos)
+	base.Parent = model
+	model.PrimaryPart = base
+
+	local head = Instance.new("Part")
+	head.Name = "Head"
+	head.Anchored = true
+	head.Size = Vector3.new(3, 3, 2.5)
+	head.Color = STATUE_COLOR
+	head.Material = Enum.Material.Concrete
+	head.CFrame = CFrame.new(spawnPos + Vector3.new(0, 5.5, 0))
+	head.Parent = model
+
+	for _, ex in ipairs({ -0.7, 0.7 }) do
+		local eye = Instance.new("Part")
+		eye.Anchored = true
+		eye.Size = Vector3.new(0.5, 0.6, 0.3)
+		eye.Color = Color3.fromRGB(15, 15, 15)
+		eye.Material = Enum.Material.SmoothPlastic
+		eye.CFrame = CFrame.new(spawnPos + Vector3.new(ex, 5.7, -1.3))
+		eye.Parent = model
+	end
+
+	model:SetAttribute("Active", false)
+	model.Parent = facility
+	return model
+end
+
+local scp = buildStatue()
+local base = scp.PrimaryPart
+
+-- ---- observation: clients report when they can see it -------------------
+local lastSeen: { [Player]: number } = {}
+Net.event("Observe").OnServerEvent:Connect(function(player, seeing)
+	if seeing == true then
+		lastSeen[player] = os.clock()
+	end
+end)
+Players.PlayerRemoving:Connect(function(p)
+	lastSeen[p] = nil
+end)
+
+local function isPlayerActiveTarget(player: Player): boolean
+	if not player:GetAttribute("InRound") or player:GetAttribute("Escaped") then
+		return false
+	end
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0
+end
+
+local function isObserved(): boolean
+	local now = os.clock()
+	for player, t in pairs(lastSeen) do
+		if now - t <= Config.SCP173.ObserveGrace and isPlayerActiveTarget(player) then
+			return true
+		end
+	end
+	return false
+end
+
+local function nearestTarget(): (Model?, number?)
+	local best, bestDist
+	for _, player in ipairs(Players:GetPlayers()) do
+		if isPlayerActiveTarget(player) then
+			local char = player.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local d = (hrp.Position - base.Position).Magnitude
+				if not bestDist or d < bestDist then
+					best, bestDist = char, d
+				end
+			end
+		end
+	end
+	return best, bestDist
+end
+
+-- ---- navigation ----------------------------------------------------------
+-- A background loop recomputes a path to the nearest player; Heartbeat just
+-- follows the cached waypoints. We keep a fixed Y so the statue glides along
+-- the (single, flat) facility floor instead of dipping to waypoint height.
+local fixedY = spawnPos.Y
+local agentParams = {
+	AgentRadius = 3,
+	AgentHeight = 9,
+	AgentCanJump = false,
+	WaypointSpacing = 4,
+}
+local waypoints: { Vector3 } = {}
+local wpIndex = 1
+
+task.spawn(function()
+	while true do
+		task.wait(0.4)
+		if not scp:GetAttribute("Active") then
+			continue
+		end
+		local target = nearestTarget()
+		local hrp = target and target:FindFirstChild("HumanoidRootPart")
+		if not hrp then
+			continue
+		end
+		local path = PathfindingService:CreatePath(agentParams)
+		local ok = pcall(function()
+			path:ComputeAsync(base.Position, hrp.Position)
+		end)
+		local list = {}
+		if ok and path.Status == Enum.PathStatus.Success then
+			for _, w in ipairs(path:GetWaypoints()) do
+				table.insert(list, w.Position)
+			end
+		else
+			list = { hrp.Position } -- straight-line fallback if no path
+		end
+		waypoints = list
+		wpIndex = 1
+	end
+end)
+
+RunService.Heartbeat:Connect(function(dt)
+	if not scp:GetAttribute("Active") or isObserved() then
+		return
+	end
+	local target, dist = nearestTarget()
+	if not target or not dist then
+		return
+	end
+
+	if dist < Config.SCP173.KillRange then
+		local hum = target:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum.Health = 0
+		end
+		return
+	end
+
+	local cur = base.Position
+	local goalPoint: Vector3? = nil
+
+	-- advance past waypoints we've already reached, then aim at the next one
+	while wpIndex <= #waypoints do
+		local wp = waypoints[wpIndex]
+		local flat = Vector3.new(wp.X, fixedY, wp.Z)
+		if (Vector3.new(flat.X, 0, flat.Z) - Vector3.new(cur.X, 0, cur.Z)).Magnitude < 3 then
+			wpIndex += 1
+		else
+			goalPoint = flat
+			break
+		end
+	end
+
+	-- fall back to heading straight at the target once the path is exhausted
+	if not goalPoint then
+		local hrp = target:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			goalPoint = Vector3.new(hrp.Position.X, fixedY, hrp.Position.Z)
+		end
+	end
+	if not goalPoint then
+		return
+	end
+
+	local delta = goalPoint - cur
+	if delta.Magnitude > 0.05 then
+		local step = math.min(Config.SCP173.WalkSpeed * dt, delta.Magnitude)
+		local newPos = cur + delta.Unit * step
+		scp:PivotTo(CFrame.lookAt(newPos, goalPoint))
+	end
+end)
+
+-- snap back to the chamber whenever it is contained
+scp:GetAttributeChangedSignal("Active"):Connect(function()
+	if not scp:GetAttribute("Active") then
+		waypoints = {}
+		wpIndex = 1
+		scp:PivotTo(CFrame.new(spawnPos))
+	end
+end)
+]]></string>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="10">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="11">
+      <Properties>
+        <string name="Name">StarterPlayerScripts</string>
+      </Properties>
+      <Item class="LocalScript" referent="12">
+        <Properties>
+          <string name="Name">ClientMain</string>
+          <string name="Source"><![CDATA[-- Client: builds the HUD, shows round/notify messages, and reports whether
+-- the local player can currently SEE SCP-173 (the heart of the freeze mechanic).
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Net = require(ReplicatedStorage:WaitForChild("Net"))
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- ---- HUD -----------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "SCPHud"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function label(name, size, pos, anchor, color)
+	local l = Instance.new("TextLabel")
+	l.Name = name
+	l.Size = size
+	l.Position = pos
+	l.AnchorPoint = anchor
+	l.BackgroundTransparency = 1
+	l.Font = Enum.Font.GothamBold
+	l.TextColor3 = color
+	l.TextStrokeTransparency = 0.4
+	l.TextScaled = true
+	l.Text = ""
+	l.Parent = gui
+	return l
+end
+
+local status = label("Status", UDim2.fromScale(0.6, 0.08), UDim2.fromScale(0.5, 0.06), Vector2.new(0.5, 0.5), Color3.fromRGB(235, 235, 235))
+local clearance = label("Clearance", UDim2.fromScale(0.25, 0.05), UDim2.new(0, 16, 1, -16), Vector2.new(0, 1), Color3.fromRGB(120, 200, 255))
+clearance.TextXAlignment = Enum.TextXAlignment.Left
+local toast = label("Toast", UDim2.fromScale(0.5, 0.06), UDim2.fromScale(0.5, 0.18), Vector2.new(0.5, 0.5), Color3.fromRGB(255, 210, 120))
+
+Net.event("RoundState").OnClientEvent:Connect(function(text)
+	status.Text = text
+end)
+
+local toastToken = 0
+Net.event("Notify").OnClientEvent:Connect(function(text)
+	toast.Text = text
+	toastToken += 1
+	local mine = toastToken
+	task.delay(2.5, function()
+		if toastToken == mine then
+			toast.Text = ""
+		end
+	end)
+end)
+
+local function updateClearance()
+	local role = player:GetAttribute("Role") or "Spectator"
+	clearance.Text = string.upper(role) .. "  •  CLEARANCE LVL " .. (player:GetAttribute("Clearance") or 0)
+end
+player:GetAttributeChangedSignal("Clearance"):Connect(updateClearance)
+player:GetAttributeChangedSignal("Role"):Connect(updateClearance)
+updateClearance()
+
+-- ---- observation reporting ----------------------------------------------
+local observe = Net.event("Observe")
+local acc = 0
+local lastSent: boolean? = nil
+
+RunService.RenderStepped:Connect(function(dt)
+	acc += dt
+	if acc < 0.1 then
+		return
+	end
+	acc = 0
+
+	local facility = workspace:FindFirstChild("Facility")
+	local scp = facility and facility:FindFirstChild("SCP173")
+	local seeing = false
+
+	if scp and scp.PrimaryPart then
+		local char = player.Character
+		local head = char and char:FindFirstChild("Head")
+		if head then
+			local base = scp.PrimaryPart
+			local toScp = base.Position - camera.CFrame.Position
+			-- roughly in front of the camera and not too far
+			if toScp.Magnitude < 250 and camera.CFrame.LookVector:Dot(toScp.Unit) > 0.35 then
+				local params = RaycastParams.new()
+				params.FilterType = Enum.RaycastFilterType.Exclude
+				params.FilterDescendantsInstances = { char, scp }
+				local hit = workspace:Raycast(head.Position, base.Position - head.Position, params)
+				seeing = hit == nil -- nothing blocking the line of sight
+			end
+		end
+	end
+
+	-- Send on change, and keep refreshing while seeing so the server's grace
+	-- window stays alive.
+	if seeing ~= lastSent or seeing then
+		observe:FireServer(seeing)
+		lastSent = seeing
+	end
+end)
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="LocalScript" referent="13">
+        <Properties>
+          <string name="Name">WeaponClient</string>
+          <string name="Source"><![CDATA[-- When the player equips a weapon tool, clicking fires a shot toward the
+-- mouse aim point. Aim resolution is the client's job; the server validates.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Net = require(ReplicatedStorage:WaitForChild("Net"))
+
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
+local fire = Net.event("Fire")
+
+local hooked: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+
+local function hookTool(tool: Instance)
+	if not tool:IsA("Tool") or not tool:GetAttribute("Weapon") or hooked[tool] then
+		return
+	end
+	hooked[tool] = true -- a tool re-enters the character on every equip; only hook once
+	tool.Activated:Connect(function()
+		fire:FireServer(mouse.Hit.Position)
+	end)
+end
+
+local function hookCharacter(char: Model)
+	char.ChildAdded:Connect(hookTool)
+	for _, child in ipairs(char:GetChildren()) do
+		hookTool(child)
+	end
+end
+
+if player.Character then
+	hookCharacter(player.Character)
+end
+player.CharacterAdded:Connect(hookCharacter)
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="Workspace" referent="14">
+    <Properties>
+      <string name="Name">Workspace</string>
+      <bool name="NeedsPivotMigration">false</bool>
+    </Properties>
+  </Item>
+</roblox>
